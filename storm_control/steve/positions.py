@@ -117,13 +117,18 @@ class Positions(QtWidgets.QListView):
         self.item_store.addLoader(PositionItem.data_type, PositionItemLoader())
 
     def addPosition(self, pos):
-        # Add to our item store.
-        position_item = PositionItem(pos)
-        self.item_store.addItem(position_item)
+        self.addPositions((pos,))
 
-        # Also add to this views model.
-        positions_standard_item = PositionsStandardItem(position_item = position_item)
-        self.position_list_model.appendRow(positions_standard_item)
+    def addPositions(self, positions):
+        """Append coord.Point positions in route order as a batch."""
+        position_items = [PositionItem(pos) for pos in positions]
+        if not position_items:
+            return
+        standard_items = [PositionsStandardItem(position_item=item)
+                          for item in position_items]
+        self.item_store.addItems(position_items)
+        # One rowsInserted notification rather than one per acquired FOV.
+        self.position_list_model.invisibleRootItem().appendRows(standard_items)
 
         self.updateTitle()
 
@@ -244,13 +249,15 @@ class Positions(QtWidgets.QListView):
             super().keyPressEvent(event)
 
     def loadPositions(self, filename):
+        new_positions = []
         with open(filename) as fp:
             for line in fp:
                 try:
                     [x, y] = line.split(",")
-                    self.addPosition(coord.Point(float(x), float(y), "um"))
+                    new_positions.append(coord.Point(float(x), float(y), "um"))
                 except ValueError:
                     pass
+        self.addPositions(new_positions)
 
     def mosaicLoaded(self):
         # Clear the current positions model. We need to do this otherwise
