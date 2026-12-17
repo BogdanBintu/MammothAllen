@@ -1,0 +1,250 @@
+From e751e19977f05768ffdcf801b1fdd4ca656f1bc6 Mon Sep 17 00:00:00 2001
+From: Bogdan Bintu <bbintu@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:23:41 -0800
+Subject: [PATCH] Dave: report copy, check and delete times for folder
+ transfers
+
+When a Copy Folders transfer ends, the transfer process prints one
+line to the Dave console with the total time and the time spent in
+each phase, e.g.
+
+  Dave transfer timing (completed) for D:\Data\run1: total 11m 42.0s
+  | copy 10m 00.0s | check 1m 30.0s | delete 12.0s
+
+- copy: robocopy copy, including any repair copy after verification
+  (noted as "incl. 1 repair pass")
+- check: robocopy list-only verification and folder identity checks
+- delete: removal of the source folder
+Phases that do not run (delete_source False) show "skipped". The line
+is also printed, marked "failed", when the transfer stops with an error.
+
+Adds tests for the summary and the duration format.
+---
+ storm_control/dave/copyFolders_windows.py     | 89 ++++++++++++++++---
+ .../test/test_dave_folder_transfer.py         | 58 ++++++++++++
+ 2 files changed, 136 insertions(+), 11 deletions(-)
+
+diff --git a/storm_control/dave/copyFolders_windows.py b/storm_control/dave/copyFolders_windows.py
+index 960b9b4..c1bc995 100644
+--- a/storm_control/dave/copyFolders_windows.py
++++ b/storm_control/dave/copyFolders_windows.py
+@@ -1,12 +1,14 @@
+ """Run Dave's Windows folder transfer in a background process."""
+ 
+ import argparse
++import contextlib
+ import os
+ from pathlib import PureWindowsPath
+ import stat
+ import subprocess
+ import sys
+ import tempfile
++import time
+ 
+ 
+ COPY_OPTIONS = ("/S", "/NOOFFLOAD", "/MT:32", "/TEE")
+@@ -16,6 +18,47 @@ VERIFY_OPTIONS = ("/L", "/FP", "/TS", "/BYTES", "/NP")
+ VERIFY_REPAIR_PASSES = 1
+ 
+ 
++def _format_duration(seconds):
++    if seconds is None:
++        return "skipped"
++    minutes, secs = divmod(seconds, 60.0)
++    hours, minutes = divmod(int(minutes), 60)
++    if hours:
++        return f"{hours}h {minutes:02d}m {secs:04.1f}s"
++    if minutes:
++        return f"{minutes}m {secs:04.1f}s"
++    return f"{secs:.1f}s"
++
++
++class TransferTiming:
++    """Wall-clock time spent copying, checking and deleting one folder."""
++
++    PHASES = ("copy", "check", "delete")
++
++    def __init__(self, clock=None):
++        self.clock = time.perf_counter if clock is None else clock
++        self.started = self.clock()
++        self.phases = dict.fromkeys(self.PHASES)
++        self.repair_passes = 0
++
++    @contextlib.contextmanager
++    def phase(self, name):
++        started = self.clock()
++        try:
++            yield
++        finally:
++            self.phases[name] = (self.phases[name] or 0.0) + self.clock() - started
++
++    def summary(self, source_path, status):
++        total = self.clock() - self.started
++        parts = [f"{name} {_format_duration(self.phases[name])}" for name in self.PHASES]
++        if self.repair_passes:
++            passes = "pass" if self.repair_passes == 1 else "passes"
++            parts[0] += f" (incl. {self.repair_passes} repair {passes})"
++        return (f"Dave transfer timing ({status}) for {source_path}: "
++                f"total {_format_duration(total)} | " + " | ".join(parts))
++
++
+ def _is_unc_path(path):
+     drive = PureWindowsPath(path).drive.lower()
+     # Include extended UNC paths, but not extended local-drive/device paths.
+@@ -98,18 +141,23 @@ def _check_transfer_folders(source_path, target_path, source_info, target_info):
+         raise ValueError("Source and destination refer to the same folder")
+ 
+ 
+-def _verify_and_repair(command, source_path, target_path, source_info, target_info):
++def _verify_and_repair(command, source_path, target_path, source_info, target_info,
++                       timing=None):
++    if timing is None:
++        timing = TransferTiming()
+     for attempt in range(VERIFY_REPAIR_PASSES + 1):
+-        _check_transfer_folders(source_path, target_path, source_info, target_info)
+-        print(f"Dave: verifying transfer of {source_path}", flush=True)
+-        code, log_path = _verify_folder(command)
++        with timing.phase("check"):
++            _check_transfer_folders(source_path, target_path, source_info, target_info)
++            print(f"Dave: verifying transfer of {source_path}", flush=True)
++            code, log_path = _verify_folder(command)
+ 
+         # Verification must not have selected any files for copying and
+         # must not report mismatches/errors. Extras at the destination are
+         # allowed, as before; we never purge the destination.
+         if code in (0, 2):
+             try:
+-                _check_transfer_folders(source_path, target_path, source_info, target_info)
++                with timing.phase("check"):
++                    _check_transfer_folders(source_path, target_path, source_info, target_info)
+             except (OSError, RuntimeError, ValueError) as error:
+                 raise RuntimeError(f"{error}. Verification log: {log_path}") from error
+             try:
+@@ -126,8 +174,11 @@ def _verify_and_repair(command, source_path, target_path, source_info, target_in
+             print(f"Dave: Robocopy verification indicates entries still need copying "
+                   f"(exit code {code}). Log: {log_path}. Retrying incremental copy.",
+                   flush=True)
+-            _check_transfer_folders(source_path, target_path, source_info, target_info)
+-            _copy_folder(command)
++            with timing.phase("check"):
++                _check_transfer_folders(source_path, target_path, source_info, target_info)
++            timing.repair_passes += 1
++            with timing.phase("copy"):
++                _copy_folder(command)
+         else:
+             raise RuntimeError(f"Robocopy verification failed (exit code {code}). "
+                                f"Source retained. Verification log: {log_path}")
+@@ -137,7 +188,19 @@ def sync(source_path, target_path, delete_source, force=False):
+     """Copy a folder and optionally delete it after verifying the transfer.
+ 
+     Keep the legacy force argument for callers. Robocopy now decides which files to skip.
++    When the transfer ends, successfully or not, print the total time and the
++    time spent copying, checking and deleting.
+     """
++    timing = TransferTiming()
++    status = "failed"
++    try:
++        _sync(source_path, target_path, delete_source, timing)
++        status = "completed"
++    finally:
++        print(timing.summary(source_path, status), flush=True)
++
++
++def _sync(source_path, target_path, delete_source, timing):
+     if not source_path or not target_path:
+         raise ValueError("Both source and destination folders are required")
+     source_path = os.path.abspath(source_path)
+@@ -155,14 +218,18 @@ def sync(source_path, target_path, delete_source, force=False):
+     if "/FFT" in copy_options:
+         print("Dave: using two-second timestamp comparison (/FFT) for UNC transfer.", flush=True)
+     command = ["robocopy", source_path, target_path, *copy_options, *RETRY_OPTIONS]
+-    _copy_folder(command)
++    with timing.phase("copy"):
++        _copy_folder(command)
+ 
+     if delete_source:
+         # Recheck metadata before purging in case any files changed during the copy.
+-        _verify_and_repair(command, source_path, target_path, source_info, target_info)
++        _verify_and_repair(command, source_path, target_path, source_info, target_info,
++                           timing)
+         print(f"Dave: verification passed for {source_path}. Deleting source folder.", flush=True)
+-        _check_transfer_folders(source_path, target_path, source_info, target_info)
+-        _delete_folder(source_path)
++        with timing.phase("check"):
++            _check_transfer_folders(source_path, target_path, source_info, target_info)
++        with timing.phase("delete"):
++            _delete_folder(source_path)
+ 
+ 
+ def main():
+diff --git a/storm_control/test/test_dave_folder_transfer.py b/storm_control/test/test_dave_folder_transfer.py
+index 1ec0671..daf748a 100644
+--- a/storm_control/test/test_dave_folder_transfer.py
++++ b/storm_control/test/test_dave_folder_transfer.py
+@@ -203,5 +203,63 @@ class DaveFolderTransferTests(unittest.TestCase):
+         self.assertSourceRetained()
+ 
+ 
++    # Timing summary printed when a transfer ends.
++    def useFakeClock(self):
++        self.now = 1000.0
++        self.patch(transfer.time, "perf_counter", lambda: self.now)
++        steps = {"copy": 600.0, "verify": 90.0}
++
++        def advance(phase, code):
++            self.now += steps[phase]
++        self.before_return = advance
++
++        def delete(path):
++            self.recordDeletion(path)
++            self.now += 12.0
++        self.delete.side_effect = delete
++
++    def timingLine(self):
++        lines = [line for line in self.console.getvalue().splitlines()
++                 if line.startswith("Dave transfer timing")]
++        self.assertEqual(len(lines), 1)
++        return lines[0]
++
++    def test_timing_reports_copy_check_and_delete(self):
++        self.useFakeClock()
++        self.sync([1, 0])
++        self.assertEqual(self.timingLine(),
++                         f"Dave transfer timing (completed) for {self.source}: total 11m 42.0s"
++                         " | copy 10m 00.0s | check 1m 30.0s | delete 12.0s")
++
++    def test_timing_without_delete_skips_check_and_delete(self):
++        self.useFakeClock()
++        self.sync([1], delete=False)
++        self.assertEqual(self.timingLine(),
++                         f"Dave transfer timing (completed) for {self.source}: total 10m 00.0s"
++                         " | copy 10m 00.0s | check skipped | delete skipped")
++
++    def test_timing_counts_repair_copy_as_copy_time(self):
++        self.useFakeClock()
++        self.sync([1, 1, 1, 0])
++        self.assertEqual(self.timingLine(),
++                         f"Dave transfer timing (completed) for {self.source}: total 23m 12.0s"
++                         " | copy 20m 00.0s (incl. 1 repair pass) | check 3m 00.0s | delete 12.0s")
++
++    def test_timing_is_reported_when_transfer_fails(self):
++        self.useFakeClock()
++        with self.assertRaisesRegex(RuntimeError, "verification failed"):
++            self.sync([1, 1, 1, 1])
++        self.assertSourceRetained()
++        self.assertEqual(self.timingLine(),
++                         f"Dave transfer timing (failed) for {self.source}: total 23m 00.0s"
++                         " | copy 20m 00.0s (incl. 1 repair pass) | check 3m 00.0s | delete skipped")
++
++    def test_duration_format(self):
++        self.assertEqual(transfer._format_duration(None), "skipped")
++        self.assertEqual(transfer._format_duration(4.25), "4.2s")
++        self.assertEqual(transfer._format_duration(65.0), "1m 05.0s")
++        self.assertEqual(transfer._format_duration(3 * 3600 + 7 * 60 + 9.5), "3h 07m 09.5s")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+
